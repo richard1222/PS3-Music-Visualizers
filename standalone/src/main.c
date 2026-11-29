@@ -31,6 +31,8 @@
 #include "ftp_server.h"
 #include "radio.h"
 #include "podcast.h"
+#include "coverart.h"
+#include "fade.h"
 #include "donate.h"
 #include "settings_layout.h"
 #include "eq.h"
@@ -57,10 +59,33 @@ static int pc_mode,yt_mode,radio_mode,pod_mode;
  * the universal stop, so it saves the episode position through this
  * hook before the stream engine shuts down. */
 static void pod_before_stop(void);
+/* Download-only podcast job (v1.21): the stream engine running
+ * without a decoder, filling the cache for later offline play.
+ * Declared here because stop_music cancels it; the rest of the
+ * download state lives with the podcast block. */
+static int pod_dl_active;
+static int pod_dl_episode=-1;
 static SDL_Surface *art_cache,*art_cache_source;
+static SDL_Surface *track_art;      /* folder cover art of the playing file track (v1.21) */
 static int rate=48000,channels=2,playing=-1,paused,decoder_open;
 static char message[160]="Choose a folder or an MP3 to begin";
-static size_t file_read(void *buf,size_t size,void *userdata) { return fread(buf,1,size,(FILE*)userdata); }
+/* Crossfade bookkeeping (v1.21): the fade state machine itself is
+ * fade.c; these track the playing file's size, the decoder's byte
+ * consumption through file_read, and its bitrate, so the main loop
+ * can arm the fade-out when the end of a local track approaches.
+ * track_bytes_read is written by the decoder's read callback and
+ * read by the UI thread - a plain long, like the rate/channels
+ * state the callback already shares. */
+static FadeState fade_state;
+static int crossfade_sec;
+static int fade_out_armed;
+static long track_file_size,track_bytes_read;
+static int track_bitrate;
+static size_t file_read(void *buf,size_t size,void *userdata) {
+    size_t n=fread(buf,1,size,(FILE*)userdata);
+    track_bytes_read+=(long)n;
+    return n;
+}
 static int file_seek(uint64_t position,void *userdata) {
     return position>LONG_MAX?-1:fseek((FILE*)userdata,(long)position,SEEK_SET);
 }
@@ -168,6 +193,25 @@ static void audio_callback(void *userdata,Uint8 *stream,int bytes) {
     Sint16 *samples=(Sint16*)stream;
     int gain=SDL_AtomicGet(&volume);
     for(size_t i=0;i<count;i++) samples[i]=(Sint16)((int)samples[i]*gain/100);
+    /* Crossfade (v1.21): the same single-funnel argument - one ramp
+     * in this callback fades every source in at its start, and
+     * local files out at their end (the main loop arms the fade-out
+     * from the decoder's byte position). With crossfade off the
+     * state sits at level 1 and this pass is skipped entirely. */
+    if(fade_active(&fade_state)) {
+        long frames=channels>0?(long)(count/(size_t)channels):(long)count;
+        float g0,g1;
+        fade_block(&fade_state,frames,&g0,&g1);
+        if((g0!=1.0f || g1!=1.0f) && frames>0) {
+            for(long i=0;i<frames;i++) {
+                float f=frames>1?g0+(g1-g0)*(float)i/(float)(frames-1):g1;
+                for(int c=0;c<channels;c++) {
+                    size_t idx=(size_t)i*(size_t)channels+(size_t)c;
+                    samples[idx]=(Sint16)((float)samples[idx]*f);
+                }
+            }
+        }
+    }
     /* Every source funnels through this one callback, so this single
      * EQ stage covers MP3, PC Audio and YouTube alike. It runs before
      * the spectrum tap below, so the visualizer shows the tuned sound. */
@@ -181,6 +225,30 @@ static void audio_callback(void *userdata,Uint8 *stream,int bytes) {
      * finished (or has failed): before that, a short read is just an
      * underrun on a growing cache file, not the end. */
     if(!pc_mode && !yt_mode && !radio_mode && (!pod_mode || podcast_download_terminal()) && count<(size_t)bytes/2) SDL_AtomicSet(&finished,1);
+}
+/* --- Folder cover art (v1.21) -------------------------------------
+ * On a file track's start, its folder is checked for artwork
+ * (coverart.c): a decoded-once BMP cache in USRDIR/artcache, so
+ * repeat plays just load a BMP. track_art_clear also drops the
+ * draw_art scale cache: it is keyed by source surface pointer,
+ * and a freed-then-realloc'd surface could alias the old entry. */
+static void track_art_clear(void) {
+    if(track_art) { SDL_FreeSurface(track_art); track_art=NULL; }
+    if(art_cache) { SDL_FreeSurface(art_cache); art_cache=NULL; }
+    art_cache_source=NULL;
+}
+static void track_art_load(const char *track_path) {
+    track_art_clear();
+    if(!track_path) return;
+    char folder[NL_PATH];
+    snprintf(folder,sizeof(folder),"%s",track_path);
+    char *slash=strrchr(folder,'/');
+    if(!slash) return;
+    *slash=0;
+    char rel[64],cache_path[800];
+    coverart_cache_name(folder,rel,sizeof(rel));
+    snprintf(cache_path,sizeof(cache_path),ASSETS "%s",rel);
+    track_art=coverart_load(folder,cache_path,ASSETS "artcache");
 }
 static void stop_music(void) {
     safety_stage(1);
@@ -199,11 +267,15 @@ static void stop_music(void) {
     if(radio_mode) radio_stop();
     radio_mode=0;
     if(pod_mode) pod_before_stop();
+    else if(pod_dl_active) { podcast_stream_stop(); pod_dl_active=0; pod_dl_episode=-1; }
     pod_mode=0;
     if(decoder_open) mp3dec_ex_close(&decoder);
     decoder_open=0;
     if(music_file) fclose(music_file);
     music_file=NULL; playing=-1; paused=0;
+    track_art_clear();
+    fade_reset(&fade_state);
+    fade_out_armed=0;
     memset(pcm,0,sizeof(pcm)); pcm_position=0;
     SDL_AtomicSet(&finished,0);
     safety_stage(0);
@@ -212,6 +284,8 @@ static int play_track(int index) {
     SDL_AudioSpec want,got;
     if(index<0 || index>=library.count) return -1;
     stop_music();
+    track_bytes_read=0;
+    { struct stat st; track_file_size=(stat(library.tracks[index].path,&st)==0 && S_ISREG(st.st_mode))?(long)st.st_size:0; }
     music_file=fopen(library.tracks[index].path,"rb");
     if(!music_file) { snprintf(message,sizeof(message),"Cannot open this track"); return -1; }
     memset(&decoder,0,sizeof(decoder));
@@ -222,6 +296,7 @@ static int play_track(int index) {
         stop_music(); snprintf(message,sizeof(message),"Invalid or unsupported MP3"); return -1;
     }
     rate=decoder.info.hz; channels=decoder.info.channels;
+    track_bitrate=decoder.info.bitrate_kbps;
     if(rate<8000 || rate>48000 || channels<1 || channels>2) {
         stop_music(); snprintf(message,sizeof(message),"Unsupported MP3 sample format"); return -1;
     }
@@ -238,7 +313,12 @@ static int play_track(int index) {
     library.tracks[index].plays++;
     counts_bump(library.tracks[index].path);
     snprintf(message,sizeof(message),"MP3 playback | %d Hz | %s",rate,channels==2?"Stereo":"Mono");
-    SDL_PauseAudioDevice(audio,0); return 0;
+    /* Arm the fade-in before unpausing, so no full-volume block
+     * can slip through ahead of the ramp. */
+    fade_begin_in(&fade_state,(long)crossfade_sec*rate);
+    SDL_PauseAudioDevice(audio,0);
+    track_art_load(library.tracks[index].path);
+    return 0;
 }
 static void play_pc(void) {
     SDL_AudioSpec want,got;
@@ -249,6 +329,7 @@ static void play_pc(void) {
     want.format=AUDIO_S16SYS; want.samples=2048; want.callback=audio_callback;
     audio=SDL_OpenAudioDevice(NULL,0,&want,&got,0);
     if(!audio) { stop_music(); snprintf(message,sizeof(message),"Audio device unavailable"); return; }
+    fade_begin_in(&fade_state,(long)crossfade_sec*rate);
     SDL_PauseAudioDevice(audio,0);
 }
 static void play_yt(const StreamInfo *info,const char *video_id) {
@@ -277,6 +358,7 @@ typedef struct { char name[64]; char url[256]; } Station;
 static Station stations[40];
 static int station_count;
 static int radio_station=-1;
+static char rec_name[160];          /* current recording's file name (v1.21) */
 static size_t radio_io_read(void *buf,size_t size,void *userdata) {
     (void)userdata;
     return radio_read((uint8_t*)buf,size);
@@ -354,6 +436,7 @@ static int radio_open_decoder(void) {
     if(!audio) { stop_music(); snprintf(message,sizeof(message),"Audio device unavailable"); return -1; }
     paused=0;
     snprintf(message,sizeof(message),"Radio | %s | %d Hz",stations[radio_station].name,rate);
+    fade_begin_in(&fade_state,(long)crossfade_sec*rate);
     SDL_PauseAudioDevice(audio,0);
     return 0;
 }
@@ -435,6 +518,52 @@ static void pod_before_stop(void) {
     pod_save_position();
     podcast_stream_stop();
 }
+/* --- Podcast downloads (v1.21) ------------------------------------
+ * Triangle in the episode list downloads the picked episode with
+ * the same stream engine, minus the decoder: the cache file fills
+ * in the background of the menu, the engine drops its .done
+ * marker at completion, and from then on the episode is a managed
+ * download - it plays fully offline (podcast.c's marker path) and
+ * Square deletes it. A partial file from a cancelled or failed
+ * download simply stays a streaming cache and resumes later, like
+ * any interrupted episode. pod_dl_marks caches the per-episode
+ * downloaded flags for the list draw (a stat per row per frame
+ * would be wasteful); it is refreshed whenever the truth can
+ * change: feed load, download end, delete. */
+static char pod_dl_title[192];
+static char pod_dl_url[512];
+static int pod_dl_marks[POD_EP_MAX];
+static void pod_ep_cache_path(int idx,char *out,size_t out_size) {
+    char rel[64];
+    podcast_cache_name(pod_eps[idx].url,rel,sizeof(rel));
+    snprintf(out,out_size,ASSETS "%s",rel);
+}
+static int pod_ep_is_downloaded(int idx) {
+    if(idx<0 || idx>=pod_ep_count) return 0;
+    char path[800];
+    pod_ep_cache_path(idx,path,sizeof(path));
+    return podcast_cache_complete(path,pod_eps[idx].length);
+}
+static void pod_refresh_dl_marks(void) {
+    for(int i=0;i<POD_EP_MAX;i++) pod_dl_marks[i]=(i<pod_ep_count)?pod_ep_is_downloaded(i):0;
+}
+static void pod_dl_start(int idx) {
+    char ca[768],path[800];
+    PodEpisode *ep=&pod_eps[idx];
+    if(!ep->playable) { snprintf(message,sizeof(message),"AAC episode - Neon Lounge plays MP3 podcasts only"); return; }
+    if(pod_ep_is_downloaded(idx)) { snprintf(message,sizeof(message),"Already downloaded - X plays it offline"); return; }
+    pod_ep_cache_path(idx,path,sizeof(path));
+    snprintf(ca,sizeof(ca),"%scerts/cacert.pem",ASSETS);
+    if(podcast_stream_start(ep->url,path,ca)) {
+        snprintf(message,sizeof(message),"Download failed to start");
+        return;
+    }
+    pod_dl_active=1;
+    pod_dl_episode=idx;
+    snprintf(pod_dl_title,sizeof(pod_dl_title),"%s",ep->title);
+    snprintf(pod_dl_url,sizeof(pod_dl_url),"%s",ep->url);
+    snprintf(message,sizeof(message),"Downloading: %s",ep->title);
+}
 static size_t pod_io_read(void *buf,size_t size,void *userdata) {
     (void)userdata;
     return podcast_read(buf,size);
@@ -498,6 +627,7 @@ static int podcast_open_decoder(void) {
     if(!audio) { stop_music(); snprintf(message,sizeof(message),"Audio device unavailable"); return -1; }
     paused=0;
     snprintf(message,sizeof(message),"Podcast | %s | %d Hz",pod_show_title[0]?pod_show_title:"Episode",rate);
+    fade_begin_in(&fade_state,(long)crossfade_sec*rate);
     SDL_PauseAudioDevice(audio,0);
     return 0;
 }
@@ -686,6 +816,31 @@ static void repeat_load(void) {
     fclose(f);
 }
 static int sleep_after_track;
+/* --- Crossfade (v1.21) ------------------------------------------------
+ * Off/1/2/3 seconds, persisted in USRDIR/crossfade.txt (the viz.txt
+ * pattern) and cycled from a Settings row. fade.c runs the ramps
+ * in the shared callback; play starts arm the fade-in, and the
+ * main loop arms the fade-out for local files from the decoder's
+ * byte position (see the housekeeping below). */
+static void crossfade_save(void) {
+    FILE *f=fopen(ASSETS "crossfade.txt","w");
+    if(!f) return;
+    fprintf(f,"%d\n",crossfade_sec);
+    fclose(f);
+}
+static void crossfade_load(void) {
+    FILE *f=fopen(ASSETS "crossfade.txt","r");
+    if(!f) return;
+    int m=0;
+    if(fscanf(f,"%d",&m)==1 && m>=0 && m<=3) crossfade_sec=m;
+    fclose(f);
+}
+static void crossfade_step(int delta) {
+    crossfade_sec=((crossfade_sec+delta)%4+4)%4;
+    crossfade_save();
+    if(crossfade_sec) snprintf(message,sizeof(message),"Crossfade: %d second%s",crossfade_sec,crossfade_sec==1?"":"s");
+    else snprintf(message,sizeof(message),"Crossfade off");
+}
 /* One tuning step in the EQ view: a band row moves that band by one
  * dB; the preset row cycles the unified preset list (built-ins then
  * Custom 1-3; from an unmatched curve, cycling starts at Flat).
@@ -972,7 +1127,11 @@ int main(int argc,char **argv) {
     eq_init(); eq_load(); viz_load(); shuffle_load(); sleep_load();
     counts_load(); sort_load(); stations_load();
     repeat_load();
+    crossfade_load();
+    fade_reset(&fade_state);
     mkdir(ASSETS "podcache",0777);  /* episode cache; fine if it exists */
+    mkdir(ASSETS "recordings",0777);  /* radio recordings (v1.21) */
+    mkdir(ASSETS "artcache",0777);    /* cover art BMP cache (v1.21) */
     pod_load();
     if(NL_DIAGNOSTIC_START()) return 6;
     NL_TRACE("before-sdl-init");
@@ -1228,7 +1387,7 @@ int main(int argc,char **argv) {
                     SDL_AudioSpec want,got; SDL_zero(want);
                     want.freq=fr; want.channels=fc; want.format=AUDIO_S16SYS; want.samples=2048; want.callback=audio_callback;
                     audio=SDL_OpenAudioDevice(NULL,0,&want,&got,0);
-                    if(audio) { rate=fr; channels=fc; yt_player_set_output_open(1); SDL_PauseAudioDevice(audio,paused); }
+                    if(audio) { rate=fr; channels=fc; yt_player_set_output_open(1); fade_begin_in(&fade_state,(long)crossfade_sec*fr); SDL_PauseAudioDevice(audio,paused); }
                 }
             }
         }
@@ -1311,6 +1470,7 @@ int main(int argc,char **argv) {
             if(section==3 && focus && settings_view==1) eq_adjust(eq_selection,-1);
             else if(section==3 && focus && settings_selection==0) change_volume(-5);
             else if(section==3 && focus && settings_selection==5) sleep_step(-1);
+            else if(section==3 && focus && settings_selection==7) crossfade_step(-1);
             else if(section==3 && focus) {}
             else if(section==0 && focus && view==0 && selection!=0 && selection!=4 && selection!=6) selection--;
             else focus=0;
@@ -1319,6 +1479,7 @@ int main(int argc,char **argv) {
             if(section==3 && focus && settings_view==1) eq_adjust(eq_selection,1);
             else if(section==3 && focus && settings_selection==0) change_volume(5);
             else if(section==3 && focus && settings_selection==5) sleep_step(1);
+            else if(section==3 && focus && settings_selection==7) crossfade_step(1);
             else if(section==3 && focus) {}
             else if(section==0 && focus && view==0 && selection!=3 && selection!=5 && selection!=7) selection++;
             else focus=1;
@@ -1509,11 +1670,12 @@ int main(int argc,char **argv) {
                     snprintf(message,sizeof(message),"Saved as %s - it joins the preset cycle",eq_user_preset_name[slot]);
                 }
             } else {
-            if(pressed&B_UP) settings_selection=(settings_selection+6)%7;
-            if(pressed&B_DOWN) settings_selection=(settings_selection+1)%7;
+            if(pressed&B_UP) settings_selection=(settings_selection+7)%8;
+            if(pressed&B_DOWN) settings_selection=(settings_selection+1)%8;
             if(pressed&B_X) {
                 if(settings_selection==4) { settings_view=1; eq_selection=0; }
                 else if(settings_selection==5) sleep_step(1);
+                else if(settings_selection==7) crossfade_step(1);
                 else if(settings_selection==6) {
                     /* Save queue as .m3u (v1.20): the current queue
                      * written where the music browser can find it. */
@@ -1557,6 +1719,34 @@ int main(int argc,char **argv) {
             if(pressed&B_X && station_count>0) {
                 if(radio_mode && radio_station==radio_sel) { stop_music(); snprintf(message,sizeof(message),"Radio stopped"); }
                 else play_radio_stream(radio_sel);
+            }
+            if(pressed&B_TRI) {
+                /* Record the playing station to USRDIR/recordings
+                 * (v1.21). radio_stop closes the file, so a station
+                 * change or stop ends the recording cleanly; the
+                 * toggle here is just the manual stop. */
+                if(radio_recording()) {
+                    radio_record_stop();
+                    snprintf(message,sizeof(message),"Recording saved to USRDIR/recordings/%s",rec_name);
+                } else if(radio_mode && audio && radio_station>=0) {
+                    char ext[8],stamp[32],clean[64],path[1024];
+                    radio_record_ext(stations[radio_station].url,ext,sizeof(ext));
+                    time_t t=time(NULL); struct tm *tmv=localtime(&t);
+                    if(tmv) strftime(stamp,sizeof(stamp),"%Y%m%d-%H%M%S",tmv);
+                    else snprintf(stamp,sizeof(stamp),"unknown-time");
+                    size_t ci=0;
+                    for(const char *p=stations[radio_station].name;*p && ci<40;p++) {
+                        char c=*p;
+                        if((c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9')) clean[ci++]=c;
+                        else if(c==' ' || c=='-' || c=='_') clean[ci++]='_';
+                    }
+                    clean[ci]=0;
+                    if(!ci) snprintf(clean,sizeof(clean),"radio");
+                    snprintf(rec_name,sizeof(rec_name),"%s-%s.%s",clean,stamp,ext);
+                    snprintf(path,sizeof(path),ASSETS "recordings/%s",rec_name);
+                    if(radio_record_start(path)) snprintf(message,sizeof(message),"Recording could not start");
+                    else snprintf(message,sizeof(message),"Recording %s to recordings/%s",stations[radio_station].name,rec_name);
+                } else snprintf(message,sizeof(message),"Play a station first - Triangle records it");
             }
         } else if(section==5) {
             int rows=pod_view==0?pod_sub_count+2:(pod_view==1?pod_ep_count:pod_result_count);
@@ -1611,6 +1801,41 @@ int main(int argc,char **argv) {
                 if(pod_sel>=pod_sub_count+2) pod_sel=pod_sub_count+1;
                 snprintf(message,sizeof(message),"Unsubscribed");
             }
+            if(pressed&B_TRI && pod_view==1 && pod_sel<pod_ep_count) {
+                /* Triangle downloads the picked episode (v1.21),
+                 * or cancels the running download - the partial
+                 * file stays behind as a resumable stream cache. */
+                if(pod_dl_active && pod_dl_episode==pod_sel) {
+                    podcast_stream_stop();
+                    pod_dl_active=0; pod_dl_episode=-1;
+                    snprintf(message,sizeof(message),"Download cancelled - partial file kept for resume");
+                }
+                else if(pod_mode && pod_episode==pod_sel) snprintf(message,sizeof(message),"That episode is playing");
+                else if(pod_dl_active) snprintf(message,sizeof(message),"Another episode is downloading - Triangle on it cancels");
+                else if(pod_mode) snprintf(message,sizeof(message),"Stop playback before downloading");
+                else pod_dl_start(pod_sel);
+            }
+            if(pressed&B_SQ && pod_view==1 && pod_sel<pod_ep_count) {
+                /* Square deletes the picked episode's download
+                 * (v1.21): cache file and .done marker. A partial
+                 * streaming cache goes too - it belongs to the
+                 * same episode and would only be re-downloaded. */
+                if(pod_mode && pod_episode==pod_sel) snprintf(message,sizeof(message),"Stop the episode before deleting its download");
+                else if(pod_dl_active && pod_dl_episode==pod_sel) snprintf(message,sizeof(message),"Cancel the download first (Triangle)");
+                else {
+                    char path[800],done[832];
+                    struct stat st;
+                    pod_ep_cache_path(pod_sel,path,sizeof(path));
+                    podcast_done_name(path,done,sizeof(done));
+                    if(stat(path,&st)!=0) snprintf(message,sizeof(message),"Nothing downloaded for this episode");
+                    else {
+                        remove(path);
+                        remove(done);
+                        pod_refresh_dl_marks();
+                        snprintf(message,sizeof(message),"Deleted download: %s",pod_eps[pod_sel].title);
+                    }
+                }
+            }
         }
         NL_INPUT(pressed,section,focus);
         if(pc_mode) {
@@ -1646,6 +1871,37 @@ int main(int argc,char **argv) {
             if(!paused && (int)(start-pod_last_save)>5000) { pod_last_save=start; pod_save_position(); }
         }
         if(pod_mode && audio && podcast_stream_status()<0) { stop_music(); snprintf(message,sizeof(message),"Podcast: download ended"); }
+        if(pod_dl_active) {
+            /* Download-only job (v1.21): the engine's terminal
+             * states are the whole UI - 4 means the .done marker
+             * is written and the episode now plays offline. */
+            int ps=podcast_stream_status();
+            if(ps==4) {
+                pod_dl_active=0; pod_dl_episode=-1;
+                pod_refresh_dl_marks();
+                snprintf(message,sizeof(message),"Downloaded: %s",pod_dl_title);
+            } else if(ps<0) {
+                pod_dl_active=0; pod_dl_episode=-1;
+                snprintf(message,sizeof(message),"Download failed: %s (partial file kept)",pod_dl_title);
+            }
+        }
+        if(crossfade_sec>0 && audio && playing>=0 && !pod_mode && !radio_mode && !fade_out_armed && track_bitrate>0 && track_file_size>0) {
+            /* Arm the local-file fade-out (v1.21): the decoder's
+             * byte consumption against the file size and bitrate
+             * estimates the remaining play time, less half a
+             * second for the decoder's read-ahead - its internal
+             * buffer means the file can sit fully read while up
+             * to a second of audio is still to play. A VBR file
+             * makes the estimate approximate; the worst case is a
+             * fade that lands a little early or gets cut short by
+             * the natural end, never a stall. */
+            long bytes_per_sec=(long)track_bitrate*125;
+            long remain=track_file_size-track_bytes_read;
+            if(remain<=((long)crossfade_sec*2-1)*bytes_per_sec/2) {
+                fade_arm_out(&fade_state,(long)crossfade_sec*rate);
+                fade_out_armed=1;
+            }
+        }
         if(ftp_take_gallery_dirty()) {
             /* The FTP thread only writes files; the gallery reload runs
              * here on the main thread, like Add artwork does. */
@@ -1819,6 +2075,16 @@ int main(int argc,char **argv) {
                 time_t t=time(NULL); struct tm *tmv=localtime(&t);
                 if(tmv) strftime(clockbuf,sizeof(clockbuf),"%H:%M",tmv);
                 ui_text(screen,36,576,20,0xa8c686,clockbuf);
+                if(sleep_armed) {
+                    /* Sleep countdown beside the corner clock
+                     * (v1.21): the footer shows it too, but the
+                     * sidebar clock is where the eye already is. */
+                    Sint32 diff=(Sint32)(sleep_deadline-start);
+                    if(diff<0) diff=0;
+                    char sl[24];
+                    snprintf(sl,sizeof(sl),"Zz %u:%02u",(unsigned)(diff/60000),(unsigned)((diff/1000)%60));
+                    ui_text(screen,126,576,20,0x9ede3c,sl);
+                }
             }
             ui_text(screen,270,30,42,0xf2f7ff,nav[section]);
             if(update_notice[0]) ui_text(screen,880,36,26,0xffc94d,update_notice);
@@ -1830,12 +2096,20 @@ int main(int argc,char **argv) {
                 else snprintf(sub,sizeof(sub),"Your music | Internal HDD and USB | Repeat: %s (SELECT cycles)",repeat_names[repeat_mode]);
                 ui_text(screen,274,88,18,0xa8c686,sub);
                 const char *home[]={"Music folder","Internal HDD","USB 0","USB 1","Current playlist","Start visualizer",pc_mode?"Disconnect PC Audio":"PC Audio - connect","YouTube"};
-                if(view==0 && background) {
+                if(view==0 && (background || (playing>=0 && track_art))) {
                     ui_rect(screen,270,190,950,280,0x11160a);
-                    draw_art(screen,background,270,190,950,280);
-                    ui_text(screen,294,232,42,0xffffff,"Your music.");
-                    ui_text(screen,294,284,42,0x9ede3c,"Your lounge.");
-                    ui_text(screen,294,358,18,0xa8c686,"MP3 playback and audio-reactive spectrum");
+                    if(playing>=0 && track_art) {
+                        /* Now playing (v1.21): the track's folder
+                         * art fills the hero panel; the slogan
+                         * lines would sit on top of it, so they
+                         * only draw over the stock background. */
+                        draw_art(screen,track_art,270,190,950,280);
+                    } else {
+                        draw_art(screen,background,270,190,950,280);
+                        ui_text(screen,294,232,42,0xffffff,"Your music.");
+                        ui_text(screen,294,284,42,0x9ede3c,"Your lounge.");
+                        ui_text(screen,294,358,18,0xa8c686,"MP3 playback and audio-reactive spectrum");
+                    }
                 }
                 int count=view==0?8:(view==1?entry_count+1:(view==3?0:library.count));
                 int first=selection>7?selection-7:0;
@@ -1953,6 +2227,9 @@ int main(int argc,char **argv) {
                     ui_text(screen,280,472,18,0xa8c686,"Use artwork you have permission to use.");
                 } else {
                     if(gallery.loaded) gallery_draw(&gallery,screen,270,135,950,400,start);
+                    else if(playing>=0 && track_art) {
+                        draw_art(screen,track_art,270,135,950,400);
+                    }
                     else if(background) {
                         draw_art(screen,background,270,135,950,400);
                     }
@@ -2031,6 +2308,7 @@ int main(int argc,char **argv) {
                 ui_text(screen,SET_TEXT_X,SET_DESC_Y(2-sfoff),18,0xa8c686,"Neon Lounge " NL_VERSION " | Updates from GitHub");
                 ui_text(screen,SET_TEXT_X,SET_DESC_Y(2-sfoff)+SET_LINE,18,0xcfe0bd,"MP3 playback | HDD, USB, PC Audio, YouTube and Podcasts");
                 }
+                if(sfoff<=3) {
                 draw_gc_tile(screen,SET_X,SET_ROW_Y(3-sfoff),SET_W,SET_TILE_H,focus && settings_selection==3);
                 ui_text(screen,SET_TEXT_X,SET_ROW_Y(3-sfoff)+SET_LABEL_DY,26,0xffffff,"Reset YouTube session");
                 ui_text(screen,SET_TEXT_X,SET_DESC_Y(3-sfoff),18,0xa8c686,"Clears the saved anonymous YouTube session if sign-in checks misbehave");
@@ -2041,6 +2319,7 @@ int main(int argc,char **argv) {
                  * through the Equalizer tile - the header badge at
                  * the top of the screen still shows it then. */
                 if(update_notice[0] && sfoff==0) ui_text(screen,SET_TEXT_X,SET_DESC_Y(3)+2*SET_LINE,18,0xffc94d,update_notice);
+                }
                 if(sfoff>=1) {
                 {
                     char eq_label[96];
@@ -2065,7 +2344,7 @@ int main(int argc,char **argv) {
                     snprintf(sat_label,sizeof(sat_label),"Sleep at end of track: %s | Square toggles - stops when the current track ends",sleep_after_track?"ON":"off");
                     ui_text(screen,SET_TEXT_X,SET_DESC_Y(5-sfoff)+SET_LINE,18,0xcfe0bd,sat_label);
                 }
-                if(sfoff==3) {
+                if(sfoff>=3) {
                     draw_gc_tile(screen,SET_X,SET_ROW_Y(6-sfoff),SET_W,SET_TILE_H,focus && settings_selection==6);
                     ui_text(screen,SET_TEXT_X,SET_ROW_Y(6-sfoff)+SET_LABEL_DY,26,0xffffff,"Save queue as playlist");
                     ui_text(screen,SET_TEXT_X,SET_DESC_Y(6-sfoff),18,0xa8c686,"Writes the current queue to /dev_hdd0/music/Neon Queue.m3u | X to save");
@@ -2073,9 +2352,19 @@ int main(int argc,char **argv) {
                     snprintf(q_label,sizeof(q_label),"%d tracks in the queue",library.count);
                     ui_text(screen,SET_TEXT_X,SET_DESC_Y(6-sfoff)+SET_LINE,18,0xcfe0bd,q_label);
                 }
+                if(sfoff==4) {
+                    /* Crossfade row (v1.21): the eighth Settings
+                     * row, on the same proven geometry. */
+                    char cf_label[64];
+                    if(crossfade_sec) snprintf(cf_label,sizeof(cf_label),"Crossfade: %d second%s",crossfade_sec,crossfade_sec==1?"":"s");
+                    else snprintf(cf_label,sizeof(cf_label),"Crossfade: Off");
+                    draw_gc_tile(screen,SET_X,SET_ROW_Y(7-sfoff),SET_W,SET_TILE_H,focus && settings_selection==7);
+                    ui_text(screen,SET_TEXT_X,SET_ROW_Y(7-sfoff)+SET_LABEL_DY,26,0xffffff,cf_label);
+                    ui_text(screen,SET_TEXT_X,SET_DESC_Y(7-sfoff),18,0xa8c686,"Local tracks fade out at the end, every source fades in | X or Left / Right to set");
+                }
                 }
             } else if(section==4) {
-                ui_text(screen,274,88,18,0xa8c686,"MP3 streams | X Play / stop | Add your own: USRDIR/stations.txt (name<TAB>url)");
+                ui_text(screen,274,88,18,0xa8c686,"MP3 streams | X Play / stop | Triangle records the playing station | Add your own: USRDIR/stations.txt");
                 if(!station_count) ui_text(screen,280,170,26,0xcfe0bd,"No stations found");
                 int rows=station_count<9?station_count:9;
                 int first=radio_sel>7?radio_sel-7:0;
@@ -2089,6 +2378,12 @@ int main(int argc,char **argv) {
                     } else snprintf(label,sizeof(label),"%s",stations[row].name);
                     draw_gc_tile(screen,266,y,960,40,focus && radio_sel==row);
                     ui_text(screen,280,y+4,26,0xf4f6ff,label);
+                }
+                if(radio_recording()) {
+                    char rl[256];
+                    int rs=radio_record_seconds();
+                    snprintf(rl,sizeof(rl),"REC %d:%02d | %ld KB | recordings/%s",rs/60,rs%60,radio_record_bytes()/1024,rec_name);
+                    ui_text(screen,280,556,18,0xff6b5e,rl);
                 }
             } else if(section==5) {
                 if(pod_view==0) {
@@ -2111,7 +2406,7 @@ int main(int argc,char **argv) {
                     }
                 } else if(pod_view==1) {
                     char sub2[300];
-                    snprintf(sub2,sizeof(sub2),"%s | X Play / stop | O back to shows",pod_subs[pod_show].title[0]?pod_subs[pod_show].title:"Podcast");
+                    snprintf(sub2,sizeof(sub2),"%s | X Play / stop | Triangle download | Square delete download | O back",pod_subs[pod_show].title[0]?pod_subs[pod_show].title:"Podcast");
                     ui_text(screen,274,88,18,0xa8c686,sub2);
                     if(!pod_ep_count) ui_text(screen,280,170,26,0xcfe0bd,"No episodes in this feed");
                     int rows=pod_ep_count<9?pod_ep_count:9;
@@ -2124,6 +2419,8 @@ int main(int argc,char **argv) {
                         const PodPos *pp=podcast_pos_find(&pod_positions,pod_eps[row].url);
                         if(!pod_eps[row].playable) snprintf(label,sizeof(label),"%s  [AAC - cannot play]",pod_eps[row].title);
                         else if(pod_mode && row==pod_episode) snprintf(label,sizeof(label),"%s  [playing]",pod_eps[row].title);
+                        else if(pod_dl_active && row==pod_dl_episode) snprintf(label,sizeof(label),"%s  [downloading]",pod_eps[row].title);
+                        else if(pod_dl_marks[row]) snprintf(label,sizeof(label),"%s  [downloaded]",pod_eps[row].title);
                         else if(pp && pp->played) snprintf(label,sizeof(label),"%s  [played]",pod_eps[row].title);
                         else if(pp && pp->seconds>5) snprintf(label,sizeof(label),"%s  [resume %d:%02d]",pod_eps[row].title,pp->seconds/60,pp->seconds%60);
                         else snprintf(label,sizeof(label),"%s",pod_eps[row].title);
@@ -2136,6 +2433,12 @@ int main(int argc,char **argv) {
                         if(ps==4) snprintf(dl,sizeof(dl),"Episode downloaded: %ld KB",podcast_downloaded()/1024);
                         else if(ps>=0) snprintf(dl,sizeof(dl),"Downloading: %ld KB",podcast_downloaded()/1024);
                         else snprintf(dl,sizeof(dl),"Download stopped");
+                        ui_text(screen,280,556,18,0xa8c686,dl);
+                    } else if(pod_dl_active) {
+                        char dl[256];
+                        long total=podcast_total();
+                        if(total>0) snprintf(dl,sizeof(dl),"Downloading: %ld / %ld KB - %s",podcast_downloaded()/1024,total/1024,pod_dl_title);
+                        else snprintf(dl,sizeof(dl),"Downloading: %ld KB - %s",podcast_downloaded()/1024,pod_dl_title);
                         ui_text(screen,280,556,18,0xa8c686,dl);
                     }
                 } else {
@@ -2234,6 +2537,12 @@ int main(int argc,char **argv) {
                         pod_episode=-1;
                         for(int i=0;i<pod_ep_count;i++) if(!strcmp(pod_eps[i].url,pod_ep_url)) { pod_episode=i; break; }
                     }
+                    if(pod_dl_active) {
+                        /* Same re-pin for the downloading episode. */
+                        pod_dl_episode=-1;
+                        for(int i=0;i<pod_ep_count;i++) if(!strcmp(pod_eps[i].url,pod_dl_url)) { pod_dl_episode=i; break; }
+                    }
+                    pod_refresh_dl_marks();
                     snprintf(message,sizeof(message),"%s: %d episodes",pod_subs[pod_show].title[0]?pod_subs[pod_show].title:"Podcast",n);
                 } else snprintf(message,sizeof(message),"Could not load that feed - check the URL");
             }

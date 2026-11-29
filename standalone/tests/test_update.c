@@ -19,7 +19,8 @@ int main(void) {
     CHECK(update_parse_version("a.b",&major,&minor)!=0);
     CHECK(update_parse_version("",&major,&minor)!=0);
     CHECK(update_parse_version("1.00x",&major,&minor)!=0);
-    CHECK(update_is_newer("1.21")==1);
+    CHECK(update_is_newer("1.22")==1);
+    CHECK(update_is_newer("1.21")==0);
     CHECK(update_is_newer("1.20")==0);
     CHECK(update_is_newer("1.19")==0);
     CHECK(update_is_newer("1.18")==0);

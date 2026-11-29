@@ -161,6 +161,40 @@ int main(void) {
     assert(strcmp(c1,c2));                                    /* distinct */
     assert(strstr(c1,"..")==NULL);                            /* no traversal */
 
+    /* --- download completeness (v1.21) --- */
+    char dpath[600],donepath[640],dname[640];
+    snprintf(dpath,sizeof(dpath),"%s/ep.mp3",dir);
+    podcast_done_name(dpath,dname,sizeof(dname));
+    assert(strstr(dname,"ep.mp3.done")!=NULL);
+    /* Missing file: never complete. */
+    assert(podcast_cache_complete(dpath,100)==0);
+    assert(podcast_cache_complete(NULL,100)==0);
+    assert(podcast_cache_complete("",100)==0);
+    FILE *df=fopen(dpath,"wb");
+    assert(df);
+    for(int i=0;i<500;i++) fputc('x',df);
+    fclose(df);
+    /* Size below the enclosure length, no marker: incomplete. */
+    assert(podcast_cache_complete(dpath,1000)==0);
+    /* Size at the enclosure length: complete even with no marker
+     * (a pre-1.21 play that finished leaves exactly this). */
+    assert(podcast_cache_complete(dpath,500)==1);
+    assert(podcast_cache_complete(dpath,499)==1);
+    /* Unknown length (0): only the marker decides. */
+    assert(podcast_cache_complete(dpath,0)==0);
+    podcast_done_name(dpath,donepath,sizeof(donepath));
+    FILE *mf=fopen(donepath,"w");
+    assert(mf);
+    fclose(mf);
+    assert(podcast_cache_complete(dpath,0)==1);
+    assert(podcast_cache_complete(dpath,1000)==1);
+    /* A marker beside an empty file is not a download. */
+    FILE *ef=fopen(dpath,"wb");
+    assert(ef);
+    fclose(ef);
+    assert(podcast_cache_complete(dpath,0)==0);
+    assert(!unlink(dpath)); assert(!unlink(donepath));
+
     assert(!unlink(path)); assert(!unlink(ppath)); assert(!rmdir(dir));
     printf("test_podcast: OK\n");
     return 0;

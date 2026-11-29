@@ -49,6 +49,15 @@ int podcast_parse_search(const char *json,PodSearchResult *out,int max);
 void podcast_url_encode(const char *in,char *out,size_t out_size);
 /* "podcache/1a2b3c4d.mp3" - stable per-URL cache file name. */
 void podcast_cache_name(const char *url,char *out,size_t out_size);
+/* "<cache_path>.done" - the sidecar the engine writes when a
+ * download finishes (v1.21). Its presence is what turns a cache
+ * file into a managed download: playable fully offline. */
+void podcast_done_name(const char *cache_path,char *out,size_t out_size);
+/* 1 when the cache file on disk is the whole episode: the .done
+ * marker exists with a non-empty file, or the file already holds
+ * at least expected_length bytes (the enclosure length; caches a
+ * pre-1.21 play left complete have no marker). Pure stdio. */
+int podcast_cache_complete(const char *cache_path,long expected_length);
 
 /* --- persistence (host-tested) --- */
 /* podcasts.txt lines: a bare feed URL, or "title<TAB>url" (what

@@ -315,6 +315,30 @@ void podcast_cache_name(const char *url,char *out,size_t out_size) {
     if(url) for(const unsigned char *p=(const unsigned char*)url;*p;p++) { h^=*p; h*=16777619UL; }
     snprintf(out,out_size,"podcache/%08lx.mp3",h&0xffffffffUL);
 }
+void podcast_done_name(const char *cache_path,char *out,size_t out_size) {
+    if(!out || !out_size) return;
+    if(!cache_path) { out[0]=0; return; }
+    snprintf(out,out_size,"%s.done",cache_path);
+}
+static long podcast_file_size(const char *path) {
+    FILE *f=fopen(path,"rb");
+    if(!f) return -1;
+    long sz=-1;
+    if(fseek(f,0,SEEK_END)==0) sz=ftell(f);
+    fclose(f);
+    return sz;
+}
+int podcast_cache_complete(const char *cache_path,long expected_length) {
+    if(!cache_path || !*cache_path) return 0;
+    long sz=podcast_file_size(cache_path);
+    if(sz<=0) return 0;
+    if(expected_length>0 && sz>=expected_length) return 1;
+    char done[800];
+    podcast_done_name(cache_path,done,sizeof(done));
+    FILE *f=fopen(done,"rb");
+    if(f) { fclose(f); return 1; }
+    return 0;
+}
 
 /* --- persistence --- */
 static void trim_line(char *s) {
@@ -452,7 +476,7 @@ static char *fetch_url(const char *url,const char *ca_path,size_t cap,long timeo
     curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT,8L);
     curl_easy_setopt(c,CURLOPT_TIMEOUT,timeout);
     curl_easy_setopt(c,CURLOPT_NOSIGNAL,1L);
-    curl_easy_setopt(c,CURLOPT_USERAGENT,"NeonLounge/1.20");
+    curl_easy_setopt(c,CURLOPT_USERAGENT,"NeonLounge/1.21");
     curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,fetch_receive);
     curl_easy_setopt(c,CURLOPT_WRITEDATA,&f);
     if(ca_path && *ca_path) {
@@ -553,7 +577,7 @@ static int pod_run(void *p) {
         curl_easy_setopt(c,CURLOPT_FAILONERROR,1L);
         curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT,8L);
         curl_easy_setopt(c,CURLOPT_NOSIGNAL,1L);
-        curl_easy_setopt(c,CURLOPT_USERAGENT,"NeonLounge/1.20");
+        curl_easy_setopt(c,CURLOPT_USERAGENT,"NeonLounge/1.21");
         curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,pod_receive);
         curl_easy_setopt(c,CURLOPT_HEADERFUNCTION,pod_header);
         curl_easy_setopt(c,CURLOPT_XFERINFOFUNCTION,pod_progress);
@@ -570,7 +594,16 @@ static int pod_run(void *p) {
     }
     if(pod_write_fp) { fclose(pod_write_fp); pod_write_fp=NULL; }
     if(SDL_AtomicGet(&pod_cancel)) SDL_AtomicSet(&pod_state,0);
-    else if(rc==CURLE_OK && pod_downloaded>0) SDL_AtomicSet(&pod_state,4);
+    else if(rc==CURLE_OK && pod_downloaded>0) {
+        /* Mark the cache file a completed download (v1.21): the
+         * marker is what later plays check for the offline path,
+         * and what the episode list shows as [downloaded]. */
+        char done[800];
+        podcast_done_name(pod_cache,done,sizeof(done));
+        FILE *mf=fopen(done,"w");
+        if(mf) fclose(mf);
+        SDL_AtomicSet(&pod_state,4);
+    }
     else SDL_AtomicSet(&pod_state,-1);
     return 0;
 }
@@ -580,6 +613,36 @@ int podcast_stream_start(const char *url,const char *cache_path,const char *ca_p
     if(snprintf(pod_url,sizeof(pod_url),"%s",url)>=(int)sizeof(pod_url)) return -1;
     if(snprintf(pod_cache,sizeof(pod_cache),"%s",cache_path)>=(int)sizeof(pod_cache)) return -1;
     if(ca_path) snprintf(pod_ca,sizeof(pod_ca),"%s",ca_path); else pod_ca[0]=0;
+    /* Downloaded episodes play fully offline (v1.21): when the
+     * .done marker is present and the cache file is non-empty,
+     * skip the network entirely - no thread, state 4 (complete),
+     * and podcast_read serves the file. Without this, resuming a
+     * completed file asks the server for bytes past EOF and some
+     * hosts answer 416, which FAILONERROR turns into a failure
+     * for an episode that is sitting complete on disk. A marker
+     * whose file vanished is stale: drop it and fall through to
+     * the normal download path. */
+    {
+        char done[800];
+        podcast_done_name(pod_cache,done,sizeof(done));
+        FILE *mf=fopen(done,"rb");
+        if(mf) {
+            fclose(mf);
+            long sz=podcast_file_size(pod_cache);
+            if(sz>0) {
+                pod_downloaded=sz;
+                pod_total_bytes=sz;
+                pod_read_pos=0;
+                pod_partial=0;
+                pod_restart=0;
+                pod_resume_offset=sz;
+                SDL_AtomicSet(&pod_cancel,0);
+                SDL_AtomicSet(&pod_state,4);
+                return 0;
+            }
+            remove(done);
+        }
+    }
     /* Resume from whatever a previous session left on disk. */
     pod_resume_offset=0;
     FILE *probe=fopen(pod_cache,"rb");
